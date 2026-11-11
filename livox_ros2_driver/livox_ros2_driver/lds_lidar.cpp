@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <chrono>
 
 #include "rapidjson/document.h"
 #include "rapidjson/filereadstream.h"
@@ -119,6 +120,10 @@ int LdsLidar::InitLdsLidar(std::vector<std::string> &broadcast_code_strs,
     timesync_->StartTimesync();
   }
 
+  // SDK callbacks can run as soon as Start() returns.
+  g_lds_ldiar = this;
+  shutting_down_ = false;
+
   /** Start livox sdk to receive lidar data */
   if (!Start()) {
     Uninit();
@@ -126,10 +131,6 @@ int LdsLidar::InitLdsLidar(std::vector<std::string> &broadcast_code_strs,
     return -1;
   }
 
-  /** Add here, only for callback use */
-  if (g_lds_ldiar == nullptr) {
-    g_lds_ldiar = this;
-  }
   is_initialized_ = true;
   printf("Livox-SDK init success!\n");
 
@@ -142,7 +143,16 @@ int LdsLidar::DeInitLdsLidar(void) {
     return -1;
   }
 
+  {
+    lock_guard<mutex> lock(config_mutex_);
+    lock_guard<mutex> power_lock(power_mutex_);
+    shutting_down_ = true;
+  }
+  if (manage_horizon_power_) {
+    StopHorizons();
+  }
   Uninit();
+  is_initialized_ = false;
   printf("Livox SDK Deinit completely!\n");
 
   if (timesync_) {
@@ -153,6 +163,55 @@ int LdsLidar::DeInitLdsLidar(void) {
 }
 
 void LdsLidar::PrepareExit(void) { DeInitLdsLidar(); }
+
+void LdsLidar::ModeCommandCb(livox_status status, uint8_t handle,
+                            uint8_t response, void *) {
+  // A successful ACK only starts the transition; OnDeviceChange confirms it.
+  fprintf(stderr, "Horizon mode command: handle=%u status=%d response=%u\n",
+          handle, status, response);
+}
+
+void LdsLidar::StopHorizons() {
+  const auto target_state = static_cast<uint8_t>(horizon_idle_mode_);
+  const char *mode_name = horizon_idle_mode_ == kLidarModeStandby ? "Standby" : "PowerSaving";
+  std::vector<uint8_t> handles;
+  {
+    lock_guard<mutex> lock(power_mutex_);
+    for (uint8_t handle = 0; handle < kMaxLidarCount; ++handle) {
+      if (horizon_connected_[handle]) {
+        handles.push_back(handle);
+      }
+    }
+  }
+  for (auto handle : handles) {
+    const auto result = LidarSetMode(handle, horizon_idle_mode_,
+                                     ModeCommandCb, this);
+    fprintf(stderr, "Horizon requesting %s: handle=%u result=%d\n",
+            mode_name, handle, result);
+  }
+  std::unique_lock<mutex> lock(power_mutex_);
+  const bool confirmed = power_changed_.wait_for(lock, std::chrono::seconds(4), [&] {
+    for (auto handle : handles) {
+      if (!horizon_connected_[handle] ||
+          horizon_state_[handle] != target_state) {
+        return false;
+      }
+    }
+    return true;
+  });
+  for (auto handle : handles) {
+    if (horizon_connected_[handle] &&
+        horizon_state_[handle] == target_state) {
+      fprintf(stderr, "Horizon %s confirmed: handle=%u state=%u\n", mode_name, handle, target_state);
+    } else {
+      fprintf(stderr, "ERROR: Horizon %s NOT confirmed: handle=%u state=%u connected=%d\n",
+              mode_name, handle, horizon_state_[handle], horizon_connected_[handle]);
+    }
+  }
+  if (!confirmed) {
+    fprintf(stderr, "ERROR: Horizon shutdown timed out; physical stop is unconfirmed\n");
+  }
+}
 
 /** Static function in LdsLidar for callback or event process ----------------*/
 
@@ -172,7 +231,7 @@ void LdsLidar::OnLidarDataCb(uint8_t handle, LivoxEthPacket *data,
 }
 
 void LdsLidar::OnDeviceBroadcast(const BroadcastDeviceInfo *info) {
-  if (info == nullptr) {
+  if (info == nullptr || g_lds_ldiar->shutting_down_) {
     return;
   }
 
@@ -234,6 +293,30 @@ void LdsLidar::OnDeviceChange(const DeviceInfo *info, DeviceEvent type) {
 
   uint8_t handle = info->handle;
   if (handle >= kMaxLidarCount) {
+    return;
+  }
+
+  if (info->type == kDeviceTypeLidarHorizon) {
+    {
+      lock_guard<mutex> lock(g_lds_ldiar->power_mutex_);
+      g_lds_ldiar->horizon_connected_[handle] = type != kEventDisconnect;
+      g_lds_ldiar->horizon_state_[handle] = info->state;
+    }
+    g_lds_ldiar->power_changed_.notify_all();
+    fprintf(stderr, "Horizon observed state: handle=%u state=%u event=%d\n",
+            handle, info->state, type);
+    lock_guard<mutex> power_lock(g_lds_ldiar->power_mutex_);
+    if (!g_lds_ldiar->shutting_down_ && g_lds_ldiar->manage_horizon_power_ &&
+        (info->state == kLidarStatePowerSaving || info->state == kLidarStateStandBy) &&
+        type != kEventDisconnect) {
+      // A wake request is in flight. Do not confirm a later shutdown using
+      // this pre-wake idle observation if Ctrl+C arrives during startup.
+      g_lds_ldiar->horizon_state_[handle] = kLidarStateUnknown;
+      const auto result = LidarSetMode(handle, kLidarModeNormal, ModeCommandCb, g_lds_ldiar);
+      fprintf(stderr, "Horizon requesting Normal: handle=%u result=%d\n", handle, result);
+    }
+  }
+  if (g_lds_ldiar->shutting_down_) {
     return;
   }
 
@@ -363,7 +446,7 @@ void LdsLidar::SetPointCloudReturnModeCb(livox_status status, uint8_t handle,
 
     lock_guard<mutex> lock(lds_lidar->config_mutex_);
     p_lidar->config.set_bits &= ~((uint32_t)(kConfigReturnMode));
-    if (!p_lidar->config.set_bits) {
+    if (!p_lidar->config.set_bits && !lds_lidar->shutting_down_) {
       LidarStartSampling(handle, StartSampleCb, lds_lidar);
       p_lidar->connect_state = kConnectStateSampling;
     }
@@ -389,7 +472,7 @@ void LdsLidar::SetCoordinateCb(livox_status status, uint8_t handle,
 
     lock_guard<mutex> lock(lds_lidar->config_mutex_);
     p_lidar->config.set_bits &= ~((uint32_t)(kConfigCoordinate));
-    if (!p_lidar->config.set_bits) {
+    if (!p_lidar->config.set_bits && !lds_lidar->shutting_down_) {
       LidarStartSampling(handle, StartSampleCb, lds_lidar);
       p_lidar->connect_state = kConnectStateSampling;
     }
@@ -418,7 +501,7 @@ void LdsLidar::SetImuRatePushFrequencyCb(livox_status status, uint8_t handle,
 
     lock_guard<mutex> lock(lds_lidar->config_mutex_);
     p_lidar->config.set_bits &= ~((uint32_t)(kConfigImuRate));
-    if (!p_lidar->config.set_bits) {
+    if (!p_lidar->config.set_bits && !lds_lidar->shutting_down_) {
       LidarStartSampling(handle, StartSampleCb, lds_lidar);
       p_lidar->connect_state = kConnectStateSampling;
     }
@@ -458,7 +541,7 @@ void LdsLidar::GetLidarExtrinsicParameterCb(
 
       lock_guard<mutex> lock(lds_lidar->config_mutex_);
       p_lidar->config.set_bits &= ~((uint32_t)(kConfigGetExtrinsicParameter));
-      if (!p_lidar->config.set_bits) {
+      if (!p_lidar->config.set_bits && !lds_lidar->shutting_down_) {
         LidarStartSampling(handle, StartSampleCb, lds_lidar);
         p_lidar->connect_state = kConnectStateSampling;
       }
@@ -485,7 +568,7 @@ void LdsLidar::SetHighSensitivityCb(livox_status status, uint8_t handle,
     printf("Set high sensitivity success!\n");
 
     lock_guard<mutex> lock(lds_lidar->config_mutex_);
-    if (!p_lidar->config.set_bits) {
+    if (!p_lidar->config.set_bits && !lds_lidar->shutting_down_) {
       LidarStartSampling(handle, StartSampleCb, lds_lidar);
       p_lidar->connect_state = kConnectStateSampling;
     };

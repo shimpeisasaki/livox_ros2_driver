@@ -49,11 +49,6 @@ namespace
 {
   const int32_t kSdkVersionMajorLimit = 2;
 
-  inline void SignalHandler(int signum)
-  {
-    rclcpp::shutdown();
-    exit(signum);
-  }
 }
 
 namespace livox_ros
@@ -64,7 +59,7 @@ LivoxDriver::LivoxDriver(const rclcpp::NodeOptions & node_options)
   RCLCPP_INFO(this->get_logger(), "Livox Ros Driver Version: %s",
     LIVOX_ROS_DRIVER_VERSION_STRING);
 
-  signal(SIGINT, SignalHandler);
+  // Use rclcpp's signal handling so the node and SDK are destroyed in order.
 
   /** Check sdk version */
   LivoxSdkVersion _sdkversion;
@@ -131,6 +126,13 @@ LivoxDriver::LivoxDriver(const rclcpp::NodeOptions & node_options)
     ParseCommandlineInputBdCode(cmdline_bd_code.c_str(), bd_code_list);
 
     LdsLidar *read_lidar = LdsLidar::GetInstance(1000 / publish_freq);
+    const auto idle_mode = this->declare_parameter("horizon_idle_mode", "standby");
+    if (idle_mode != "standby" && idle_mode != "power_saving") {
+      throw std::invalid_argument("horizon_idle_mode must be standby or power_saving");
+    }
+    read_lidar->SetManageHorizonPower(
+        this->declare_parameter("manage_horizon_power", false),
+        idle_mode == "standby" ? kLidarModeStandby : kLidarModePowerSaving);
     lddc_ptr_->RegisterLds(static_cast<Lds *>(read_lidar));
     ret = read_lidar->InitLdsLidar(bd_code_list, user_config_path.c_str());
     if (!ret) {
@@ -195,7 +197,13 @@ LivoxDriver::LivoxDriver(const rclcpp::NodeOptions & node_options)
 LivoxDriver::~LivoxDriver()
 {
   exit_signal_.set_value();
-  poll_thread_->join();
+  // The polling thread may be waiting without a connected sensor.
+  if (lddc_ptr_ && lddc_ptr_->lds_) {
+    lddc_ptr_->lds_->semaphore_.Signal();
+  }
+  if (poll_thread_ && poll_thread_->joinable()) {
+    poll_thread_->join();
+  }
 }
 
 void LivoxDriver::pollThread()

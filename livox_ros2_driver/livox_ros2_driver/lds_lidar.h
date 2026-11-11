@@ -28,6 +28,8 @@
 #define LIVOX_ROS_DRIVER_LDS_LIDAR_H_
 
 #include <memory>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 
@@ -51,6 +53,10 @@ class LdsLidar : public Lds {
   int InitLdsLidar(std::vector<std::string> &broadcast_code_strs,
                    const char *user_config_path);
   int DeInitLdsLidar(void);
+  void SetManageHorizonPower(bool enabled, LidarMode idle_mode) {
+    manage_horizon_power_ = enabled;
+    horizon_idle_mode_ = idle_mode;
+  }
 
  private:
   LdsLidar(uint32_t interval_ms);
@@ -63,6 +69,9 @@ class LdsLidar : public Lds {
                             uint32_t data_num, void *client_data);
   static void OnDeviceBroadcast(const BroadcastDeviceInfo *info);
   static void OnDeviceChange(const DeviceInfo *info, DeviceEvent type);
+  static void ModeCommandCb(livox_status status, uint8_t handle,
+                            uint8_t response, void *client_data);
+  void StopHorizons();
   static void StartSampleCb(livox_status status, uint8_t handle,
                             uint8_t response, void *clent_data);
   static void StopSampleCb(livox_status status, uint8_t handle,
@@ -114,6 +123,13 @@ class LdsLidar : public Lds {
   TimeSync *timesync_;
   TimeSyncConfig timesync_config_;
   std::mutex config_mutex_;
+  bool manage_horizon_power_ = false;
+  LidarMode horizon_idle_mode_ = kLidarModeStandby;
+  std::atomic<bool> shutting_down_{false};
+  std::mutex power_mutex_;
+  std::condition_variable power_changed_;
+  bool horizon_connected_[kMaxLidarCount] = {};
+  uint8_t horizon_state_[kMaxLidarCount] = {};
 };
 
 }  // namespace livox_ros

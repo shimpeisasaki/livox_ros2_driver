@@ -530,7 +530,7 @@ void Lddc::PollingLidarPointCloudData(uint8_t handle, LidarDevice *lidar) {
     return;
   }
 
-  while (!QueueIsEmpty(p_queue)) {
+  while (rclcpp::ok() && !QueueIsEmpty(p_queue)) {
     uint32_t used_size = QueueUsedSize(p_queue);
     uint32_t onetime_publish_packets = lidar->onetime_publish_packets;
     if (used_size < onetime_publish_packets) {
@@ -552,7 +552,7 @@ void Lddc::PollingLidarImuData(uint8_t handle, LidarDevice *lidar) {
   if (p_queue->storage_packet == nullptr) {
     return;
   }
-  while (!QueueIsEmpty(p_queue)) {
+  while (rclcpp::ok() && !QueueIsEmpty(p_queue)) {
     PublishImuData(p_queue, 1, handle);
   }
 }
@@ -562,6 +562,9 @@ void Lddc::DistributeLidarData(void) {
     return;
   }
   lds_->semaphore_.Wait();
+  if (!rclcpp::ok()) {
+    return;
+  }
   for (uint32_t i = 0; i < lds_->lidar_count_; i++) {
     uint32_t lidar_id = i;
     LidarDevice *lidar = &lds_->lidars_[lidar_id];
