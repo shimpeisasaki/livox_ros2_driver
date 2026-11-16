@@ -1,6 +1,12 @@
 # Livox ROS2 Driver([览沃ROS2驱动程序中文说明](https://github.com/Livox-SDK/livox_ros2_driver/blob/master/README_CN.md))
 
 The Livox ROS2 driver is a driver package based on ROS2, specifically used to connect LiDAR products produced by Livox.
+
+For this workspace's Humble/Horizon deployment, read
+[local maintenance and adopted references](LOCAL_MAINTENANCE.md) first.
+The upstream installation text below also covers older environments; it is not
+authorization to change system SDK libraries or start a sensor.
+
 ## 0. Version and Release History
 
 ### 0.1 Current Version
