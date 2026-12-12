@@ -100,6 +100,22 @@ rclcpp_components_register_node(${PROJECT_NAME}
 )
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(sensor_clock_reference test/test_sensor_clock_reference.py
+    ENV PYTHONNOUSERSITE=1)
+  ament_add_pytest_test(calibration_profile test/test_calibration_profile.py ENV PYTHONNOUSERSITE=1)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME clock_parity COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/compare_clock.py $<TARGET_FILE:clock_trace>
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/reference/horizon_time_bridge)
+  set_tests_properties(clock_parity PROPERTIES ENVIRONMENT "PYTHONNOUSERSITE=1")
+  add_executable(clock_trace test/clock_trace.cpp)
+  target_include_directories(clock_trace PRIVATE livox_ros2_driver)
+  ament_add_gtest(test_driver_output test/test_driver_output.cpp
+    ENV ROS_DOMAIN_ID=216 ROS_LOCALHOST_ONLY=1)
+  target_include_directories(test_driver_output PRIVATE ${livox_sdk_INCLUDE_DIRS})
+  target_link_libraries(test_driver_output ${PROJECT_NAME})
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # uncomment the line when a copyright and license is not present in all source files
@@ -109,6 +125,8 @@ if(BUILD_TESTING)
   #set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
+
+install(PROGRAMS scripts/horizon_imu_calibrate DESTINATION lib/${PROJECT_NAME})
 
 ament_auto_package(INSTALL_TO_SHARE
   config

@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Record stationary raw Horizon IMU; estimate gyro bias with held-out data.
+
+Subscribes only: start the Horizon separately and keep it stationary. Raw
+acceleration defaults to driver SI; --acceleration-unit g accepts legacy SDK data.
+Stored raw.csv and historical report acceleration remain in g. A single pose
+cannot calibrate accel bias. Driver calibration must be disabled during recording.
+"""
+import argparse
+import csv
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import rclpy
+from rcl_interfaces.srv import GetParameters
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import Imu
+from rcl_interfaces.msg import ParameterType
+import yaml
+
+
+def validate_input(values, acceleration_unit):
+    """Reject corrected data before starting a new absolute bias calibration."""
+    if len(values) != 3 or values[2].type != ParameterType.PARAMETER_BOOL or not values[2].bool_value:
+        raise RuntimeError('Start Horizon with enable_imu:=true before calibration')
+    if values[0].type != ParameterType.PARAMETER_BOOL or values[0].bool_value:
+        raise RuntimeError('Start Horizon with apply_imu_calibration:=false before calibration')
+    expected = 'm_s2' if acceleration_unit == 'm_s2' else 'g'
+    if values[1].type != ParameterType.PARAMETER_STRING or values[1].string_value != expected:
+        raise RuntimeError('Driver acceleration unit does not match --acceleration-unit')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--topic', default='/livox/imu')
+    parser.add_argument('--driver-node', default='/horizon_driver')
+    parser.add_argument('--broadcast-code', required=True)
+    parser.add_argument('--acceleration-unit', choices=['m_s2', 'g'], default='m_s2')
+    parser.add_argument('--pose-description', default='stationary; orientation unspecified')
+    args = parser.parse_args()
+    rclpy.init()
+    node = rclpy.create_node('horizon_imu_calibration')
+    try:
+        client = node.create_client(GetParameters, args.driver_node.rstrip('/') + '/get_parameters')
+        if not client.wait_for_service(timeout_sec=5.):
+            raise RuntimeError('Driver parameter service unavailable')
+        future = client.call_async(GetParameters.Request(
+            names=['imu_calibration_enabled', 'imu_acceleration_unit', 'enable_imu']))
+        rclpy.spin_until_future_complete(node, future, timeout_sec=5.)
+        if not future.done() or future.result() is None:
+            raise RuntimeError('Driver parameters unavailable')
+        validate_input(future.result().values, args.acceleration_unit)
+        if len(args.broadcast_code) != 15 or not all(
+                '0' <= c <= '9' or 'A' <= c <= 'Z' for c in args.broadcast_code):
+            raise ValueError('Expected the 15-character sensor broadcast code')
+        args.output.mkdir(parents=True, exist_ok=False)
+    except BaseException:
+        node.destroy_node()
+        rclpy.try_shutdown()
+        raise
+    rows = []
+    first = None
+    last_receive = time.monotonic()
+    phase_name = None
+
+    def receive(msg):
+        nonlocal first, last_receive, phase_name
+        now = time.monotonic()
+        last_receive = now
+        if first is None:
+            first = now
+        elapsed = now - first
+        phase = 'warmup' if elapsed < 60 else ('calibration' if elapsed < 120 else 'validation')
+        if phase != phase_name:
+            print(f'{phase}: keep the Horizon stationary', flush=True)
+            phase_name = phase
+        gyro = msg.angular_velocity
+        acc = msg.linear_acceleration
+        scale = 1.0 / 9.80665 if args.acceleration_unit == 'm_s2' else 1.0
+        rows.append([phase, elapsed, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+                     gyro.x, gyro.y, gyro.z, acc.x * scale, acc.y * scale, acc.z * scale])
+
+    sub = node.create_subscription(Imu, args.topic, receive, QoSProfile(
+        depth=200, reliability=ReliabilityPolicy.BEST_EFFORT))
+    try:
+        while first is None or time.monotonic() - first < 150:
+            rclpy.spin_once(node, timeout_sec=0.2)
+            if time.monotonic() - last_receive > 10:
+                raise RuntimeError('No IMU data for 10 seconds')
+    finally:
+        with (args.output / 'raw.csv').open('w') as output:
+            writer = csv.writer(output)
+            writer.writerow(['phase', 'elapsed_s', 'sensor_time_s',
+                             'gyro_x_rad_s', 'gyro_y_rad_s', 'gyro_z_rad_s',
+                             'acc_x_g', 'acc_y_g', 'acc_z_g'])
+            writer.writerows(rows)
+        node.destroy_subscription(sub)
+        node.destroy_node()
+        rclpy.shutdown()
+
+    groups = {name: np.array([r[3:] for r in rows if r[0] == name])
+              for name in ('calibration', 'validation')}
+    report = {'pose': args.pose_description, 'acceleration_calibrated': False,
+              'input_topic': args.topic, 'input_acceleration_unit': args.acceleration_unit}
+    for name, values in groups.items():
+        if len(values) < 1000 or not np.isfinite(values).all():
+            raise RuntimeError(f'Insufficient/invalid {name} data: {len(values)}')
+        report[name] = {'samples': len(values), 'mean': values.mean(axis=0).tolist(),
+                        'std': values.std(axis=0, ddof=1).tolist()}
+    train, validation = groups['calibration'], groups['validation']
+    bias = train[:, :3].mean(axis=0)
+    residual = validation[:, :3] - bias
+    report['gyro_bias_rad_s'] = bias.tolist()
+    report['validation_residual_mean_rad_s'] = residual.mean(axis=0).tolist()
+    report['validation_acceleration_norm_g'] = float(np.linalg.norm(validation[:, 3:], axis=1).mean())
+    report['accepted'] = bool(
+        np.max(np.abs(bias)) < 0.05 and
+        all(np.max(group[:, :3].std(axis=0)) < 0.01 and
+            np.max(group[:, 3:].std(axis=0)) < 0.03 for group in groups.values()) and
+        np.max(np.abs(residual.mean(axis=0))) < 0.003 and
+        0.8 < report['validation_acceleration_norm_g'] < 1.2)
+    (args.output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+    if not report['accepted']:
+        raise RuntimeError('Stationarity/held-out validation failed; calibration not accepted')
+    config = {'/**': {'ros__parameters': {
+        'imu_acceleration_unit': 'm_s2',
+        'imu_calibration_enabled': True,
+        'imu_calibration_broadcast_code': args.broadcast_code,
+        'gyro_bias_rad_s': bias.tolist(),
+        'gyro_variance': train[:, :3].var(axis=0, ddof=1).tolist(),
+        'acceleration_variance': (train[:, 3:] * 9.80665).var(axis=0, ddof=1).tolist(),
+    }}}
+    (args.output / f'horizon_imu_{args.broadcast_code}.yaml').write_text(yaml.safe_dump(config, sort_keys=False))
+    print(json.dumps(report, indent=2), flush=True)
+
+
+if __name__ == '__main__':
+    main()

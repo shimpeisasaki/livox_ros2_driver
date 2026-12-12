@@ -38,6 +38,8 @@ const uint32_t KEthPacketMaxLength = 1500;
 typedef struct {
   uint64_t time_rcv; /**< receive time when data arrive */
   uint32_t point_num;
+  int64_t host_ros_ns;     // SDK receive observation, not sensor PPS time_rcv.
+  int64_t host_steady_ns;
   uint8_t raw_data[KEthPacketMaxLength];
 } StoragePacket;
 
@@ -80,7 +82,8 @@ uint32_t QueueIsFull(LidarDataQueue *queue);
 uint32_t QueueIsEmpty(LidarDataQueue *queue);
 uint32_t QueuePush(LidarDataQueue *queue, StoragePacket *storage_packet);
 uint32_t QueuePushAny(LidarDataQueue *queue, uint8_t *data, uint32_t length,
-                      uint64_t time_rcv, uint32_t point_num);
+                      uint64_t time_rcv, uint32_t point_num,
+                      int64_t host_ros_ns = 0, int64_t host_steady_ns = 0);
 
 }  // namespace livox_ros
 #endif

@@ -276,7 +276,10 @@ void LdsLidar::OnDeviceBroadcast(const BroadcastDeviceInfo *info) {
     p_lidar->config.enable_fan = config.enable_fan;
     p_lidar->config.return_mode = config.return_mode;
     p_lidar->config.coordinate = config.coordinate;
-    p_lidar->config.imu_rate = config.imu_rate;
+    // One driver switch owns acquisition as well as publication, overriding JSON.
+    p_lidar->config.imu_rate = g_lds_ldiar->ImuEnabled() ? kImuFreq200Hz : kImuFreq0Hz;
+    printf("Lidar[%s] IMU acquisition %s (rate=%u)\n", info->broadcast_code,
+           g_lds_ldiar->ImuEnabled() ? "enabled" : "disabled", p_lidar->config.imu_rate);
     p_lidar->config.extrinsic_parameter_source =
         config.extrinsic_parameter_source;
     p_lidar->config.enable_high_sensitivity = config.enable_high_sensitivity;

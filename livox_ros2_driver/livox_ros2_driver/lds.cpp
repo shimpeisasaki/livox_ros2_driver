@@ -635,6 +635,10 @@ void Lds::UpdateLidarInfoByEthPacket(LidarDevice *p_lidar, \
 }
 
 void Lds::StorageRawPacket(uint8_t handle, LivoxEthPacket* eth_packet) {
+  if (eth_packet->data_type == kImu && !imu_enabled_) return;
+  const int64_t host_ros_ns = host_clock_ ? host_clock_() : 0;
+  const int64_t host_steady_ns = host_clock_ ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
   LidarDevice *p_lidar = &lidars_[handle];
   LidarPacketStatistic *packet_statistic = &p_lidar->statistic_info;
   LdsStamp cur_timestamp;
@@ -674,7 +678,7 @@ void Lds::StorageRawPacket(uint8_t handle, LivoxEthPacket* eth_packet) {
       QueuePushAny(p_queue, (uint8_t *)eth_packet,
           GetEthPacketLen(eth_packet->data_type),
           packet_statistic->timebase,
-          GetPointsPerPacket(eth_packet->data_type));
+          GetPointsPerPacket(eth_packet->data_type), host_ros_ns, host_steady_ns);
       if (QueueUsedSize(p_queue) > p_lidar->onetime_publish_packets) {
         if (semaphore_.GetCount() <= 0) {
           semaphore_.Signal();
@@ -705,7 +709,7 @@ void Lds::StorageRawPacket(uint8_t handle, LivoxEthPacket* eth_packet) {
       QueuePushAny(p_queue, (uint8_t *)eth_packet,
           GetEthPacketLen(eth_packet->data_type),
           packet_statistic->imu_timebase,
-          GetPointsPerPacket(eth_packet->data_type));
+          GetPointsPerPacket(eth_packet->data_type), host_ros_ns, host_steady_ns);
     }
   }
 }

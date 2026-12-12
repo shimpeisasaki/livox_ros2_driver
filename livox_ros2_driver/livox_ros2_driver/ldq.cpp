@@ -118,11 +118,14 @@ uint32_t QueuePush(LidarDataQueue *queue, StoragePacket *storage_packet) {
 }
 
 uint32_t QueuePushAny(LidarDataQueue *queue, uint8_t *data, uint32_t length,
-                      uint64_t time_rcv, uint32_t point_num) {
+                      uint64_t time_rcv, uint32_t point_num,
+                      int64_t host_ros_ns, int64_t host_steady_ns) {
   uint32_t wr_idx = queue->wr_idx & queue->mask;
 
   queue->storage_packet[wr_idx].time_rcv = time_rcv;
   queue->storage_packet[wr_idx].point_num = point_num;
+  queue->storage_packet[wr_idx].host_ros_ns = host_ros_ns;
+  queue->storage_packet[wr_idx].host_steady_ns = host_steady_ns;
   memcpy(queue->storage_packet[wr_idx].raw_data, data, length);
 
   queue->wr_idx++;

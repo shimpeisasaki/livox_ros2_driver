@@ -59,3 +59,20 @@ Read paths, sizes, metadata and summaries before recordings, clouds or large log
 Read payloads only for a named question with bounded files/topics/time/sample count.
 Exclude generated output/data/cache from broad searches. Keep complete logs separately,
 show bounded causal excerpts and preserve command exit codes. Follow [AGENTS.md](AGENTS.md).
+
+## 2026-11-19 driver time and units
+
+The optional fixed-offset mapper and SI acceleration contract are owned by
+[TIME_UNITS](TIME_UNITS.md). CAT launch opts in; generic defaults and the
+adopted Horizon power/Standby shutdown lifecycle remain unchanged. Offline
+implementation evidence is in [validation](validation/time_units_20261119.md).
+
+The same-day follow-up moves sensor gyro bias/covariance and the calibration tool
+into the driver, removes CAT processing helpers and publishes final IMU directly.
+See [the follow-up evidence](validation/imu_direct_20261119.md); earlier offline
+and two-node hardware results retain their original scope.
+
+Livox IMU is now opt-in (`enable_imu=false` by default). Disabled Horizon requests
+0 Hz and bypasses software intake/processing/publication; cloud-only host-offset
+mapping uses captured SDK packet receive times. See [current contract](TIME_UNITS.md)
+and [validation](validation/imu_optional_20261119.md).

@@ -27,6 +27,9 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdint.h>
+#include <chrono>
+#include <sstream>
+#include <stdexcept>
 
 #include <rclcpp/rclcpp.hpp>
 #include <pcl_conversions/pcl_conversions.h>
@@ -59,6 +62,131 @@ Lddc::Lddc(int format, int multi_topic, int data_src, int output_type,
 Lddc::~Lddc() {
   if (lds_) {
     lds_->PrepareExit();
+  }
+}
+
+void Lddc::SetRosNode(rclcpp::Node *node) {
+  cur_node_ = node;
+  rcl_interfaces::msg::ParameterDescriptor fixed;
+  fixed.read_only = true;
+  const auto mode = node->declare_parameter("timestamp_mode", "sensor", fixed);
+  const auto unit = node->declare_parameter("imu_acceleration_unit", "g", fixed);
+  if (mode != "sensor" && mode != "host_offset") {
+    throw std::invalid_argument("timestamp_mode must be sensor or host_offset");
+  }
+  if (unit != "g" && unit != "m_s2") {
+    throw std::invalid_argument("imu_acceleration_unit must be g or m_s2");
+  }
+  enable_imu_ = node->declare_parameter("enable_imu", false, fixed);
+  sensor_clock_ = SensorClock(enable_imu_);
+  host_offset_ = mode == "host_offset";
+  imu_si_ = unit == "m_s2";
+  imu_calibration_.Configure(
+      (node->declare_parameter("imu_calibration_enabled", false, fixed) && enable_imu_),
+      node->declare_parameter("imu_calibration_broadcast_code", "", fixed),
+      node->declare_parameter("gyro_bias_rad_s", std::vector<double>{0., 0., 0.}, fixed),
+      node->declare_parameter("gyro_variance", std::vector<double>{0.0004, 0.0004, 0.0004}, fixed),
+      node->declare_parameter("acceleration_variance", std::vector<double>{0.01, 0.01, 0.01}, fixed));
+  if (imu_calibration_.enabled() && (!imu_si_ || transfer_format_ != kPointCloud2Msg || use_multi_topic_ ||
+      data_src_ != kSourceRawLidar || output_type_ != kOutputToRos)) {
+    throw std::invalid_argument("IMU calibration requires single-topic live PointCloud2 and SI ROS output");
+  }
+  if (host_offset_ && (transfer_format_ != kPointCloud2Msg || use_multi_topic_ ||
+      data_src_ != kSourceRawLidar || output_type_ != kOutputToRos || frame_id_.empty())) {
+    throw std::invalid_argument(
+        "host_offset requires single-topic live PointCloud2 ROS output and a nonempty frame");
+  }
+  if (host_offset_) {
+    time_status_ = node->create_publisher<std_msgs::msg::String>(
+        "livox/time_status", rclcpp::QoS(1).reliable().transient_local());
+    status_timer_ = node->create_wall_timer(std::chrono::milliseconds(500),
+                                           [this]() { ReportTimeStatus(); });
+  }
+}
+
+// Only the distribution thread updates mapping. Cloud-only input carries the
+// SDK receive clock pair; IMU-enabled input retains distribution observations.
+// The status timer takes the same mutex. SDK callbacks never touch this state.
+// The caller holds the mutex across mapping AND publishing, so a latched fault
+// cannot race an accepted message waiting to publish on the other stream.
+bool Lddc::MapStamp(SensorClock::Stream stream, uint8_t handle,
+                    builtin_interfaces::msg::Time &stamp, const StoragePacket *observation) {
+  if (imu_calibration_.enabled() &&
+      imu_calibration_.broadcast_code() != lds_->lidars_[handle].info.broadcast_code) {
+    if (sensor_clock_.fault.empty()) {
+      sensor_clock_.Latch("imu_calibration_device_mismatch");
+      RCLCPP_ERROR(cur_node_->get_logger(), "%s", sensor_clock_.fault.c_str());
+    }
+  }
+  if (!host_offset_) return sensor_clock_.fault.empty();
+  if (clock_handle_ == -1) clock_handle_ = handle;
+  if (clock_handle_ != handle) sensor_clock_.Latch("multiple_sensor_clocks");
+  const auto publish_ros = cur_node_->now().nanoseconds();
+  int64_t ros = publish_ros;
+  int64_t steady = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  const auto publish_steady = steady;
+  int64_t source = rclcpp::Time(stamp).nanoseconds();
+  if (!enable_imu_) {
+    // Use the actual first raw packet's receive pair, before frame aggregation.
+    // It also exposes raw clock jumps before upstream's missing-packet filler.
+    if (!observation || observation->host_ros_ns <= 0 || observation->host_steady_ns <= 0) {
+      ++dropped_[stream];
+      sensor_clock_.reason = "missing_receive_observation";
+      return false;
+    }
+    ros = observation->host_ros_ns;
+    steady = observation->host_steady_ns;
+    source = GetStoragePacketTimestamp(const_cast<StoragePacket *>(observation), kSourceRawLidar);
+    if (std::abs((publish_ros - ros) - (publish_steady - steady)) > 250000000) {
+      sensor_clock_.Latch("host_clock_jump");
+      ++dropped_[stream];
+      return false;
+    }
+  }
+  int64_t mapped = 0;
+  if (!sensor_clock_.Observe(stream, source, ros, steady, mapped)) {
+    ++dropped_[stream];
+    return false;
+  }
+  mapped = rclcpp::Time(stamp).nanoseconds() + sensor_clock_.offset_ns;
+  if (publish_ros - mapped < -50000000) {
+    sensor_clock_.Latch("sensor_clock_ahead");
+    ++dropped_[stream];
+    return false;
+  }
+  if (publish_ros - mapped > 500000000) {
+    ++dropped_[stream];
+    sensor_clock_.reason = "delayed_input";
+    return false;
+  }
+  stamp = rclcpp::Time(mapped);
+  ++published_[stream];
+  return true;
+}
+
+void Lddc::ReportTimeStatus() {
+  std::lock_guard<std::mutex> lock(clock_mutex_);
+  const auto &clock = sensor_clock_;
+  const std::string state = !clock.fault.empty() ? "fault" :
+      (clock.mapped_epoch ? "mapped" : "warming_up");
+  std::ostringstream json;
+  json << "{\"state\":\"" << state << "\",\"mode\":\"host_offset\",\"imu_enabled\":"
+       << (enable_imu_ ? "true" : "false") << ",\"clock_observation\":\""
+       << (enable_imu_ ? "distribution" : "cloud_packet_receive") << "\",\"offset_ns\":";
+  if (clock.mapped_epoch) json << clock.offset_ns;
+  else json << "null";
+  json << ",\"reason\":\"" << (clock.fault.empty() ? clock.reason : clock.fault)
+       << "\",\"warmup_resets\":" << clock.warmup_resets
+       << ",\"published\":{\"cloud\":" << published_[0] << ",\"imu\":" << published_[1]
+       << "},\"dropped\":{\"cloud\":" << dropped_[0] << ",\"imu\":" << dropped_[1] << "}}";
+  std_msgs::msg::String message;
+  message.data = json.str();
+  time_status_->publish(message);
+  if (state != last_state_) {
+    if (state == "fault") RCLCPP_ERROR(cur_node_->get_logger(), "%s", message.data.c_str());
+    else RCLCPP_INFO(cur_node_->get_logger(), "%s", message.data.c_str());
+    last_state_ = state;
   }
 }
 
@@ -137,11 +265,26 @@ void Lddc::InitPointcloud2MsgHeader(sensor_msgs::msg::PointCloud2& cloud) {
 
 uint32_t Lddc::PublishPointcloud2(LidarDataQueue *queue, uint32_t packet_num,
                                   uint8_t handle) {
+  // A fault is permanent for this driver instance. Drain queued packets directly
+  // rather than running upstream's missing-packet filler on an invalid epoch.
+  if (host_offset_ || imu_calibration_.enabled()) {
+    std::lock_guard<std::mutex> lock(clock_mutex_);
+    if (!sensor_clock_.fault.empty()) {
+      uint32_t consumed = 0;
+      while (consumed < packet_num && !QueueIsEmpty(queue)) {
+        QueuePopUpdate(queue);
+        ++consumed;
+      }
+      ++dropped_[SensorClock::Cloud];
+      return consumed;
+    }
+  }
   uint64_t timestamp = 0;
   uint64_t last_timestamp = 0;
   uint32_t published_packet = 0;
 
   StoragePacket storage_packet;
+  StoragePacket clock_observation{};
   LidarDevice *lidar = &lds_->lidars_[handle];
   if (GetPublishStartTime(lidar, queue, &last_timestamp, &storage_packet)) {
     /* the remaning packets in queue maybe not enough after skip */
@@ -164,6 +307,7 @@ uint32_t Lddc::PublishPointcloud2(LidarDataQueue *queue, uint32_t packet_num,
     LivoxEthPacket *raw_packet =
         reinterpret_cast<LivoxEthPacket *>(storage_packet.raw_data);
     timestamp = GetStoragePacketTimestamp(&storage_packet, data_source);
+    if (!published_packet) clock_observation = storage_packet;
     int64_t packet_gap = timestamp - last_timestamp;
     if ((packet_gap > lidar->packet_interval_max) &&
         lidar->data_is_pubulished) {
@@ -215,7 +359,8 @@ uint32_t Lddc::PublishPointcloud2(LidarDataQueue *queue, uint32_t packet_num,
       std::dynamic_pointer_cast<rclcpp::Publisher
       <sensor_msgs::msg::PointCloud2>>(GetCurrentPublisher(handle));
   if (kOutputToRos == output_type_) {
-    publisher->publish(cloud);
+    std::lock_guard<std::mutex> lock(clock_mutex_);
+    if (MapStamp(SensorClock::Cloud, handle, cloud.header.stamp, &clock_observation)) publisher->publish(cloud);
   } else {
 #if 0    
     if (bag_) {
@@ -468,6 +613,10 @@ uint32_t Lddc::PublishCustomPointcloud(LidarDataQueue *queue,
 
 uint32_t Lddc::PublishImuData(LidarDataQueue *queue, uint32_t packet_num,
                               uint8_t handle) {
+  if (!enable_imu_) {
+    QueuePopUpdate(queue);
+    return 1;
+  }
   uint64_t timestamp = 0;
   uint32_t published_packet = 0;
 
@@ -492,9 +641,12 @@ uint32_t Lddc::PublishImuData(LidarDataQueue *queue, uint32_t packet_num,
   imu_data.angular_velocity.x = imu->gyro_x;
   imu_data.angular_velocity.y = imu->gyro_y;
   imu_data.angular_velocity.z = imu->gyro_z;
-  imu_data.linear_acceleration.x = imu->acc_x;
-  imu_data.linear_acceleration.y = imu->acc_y;
-  imu_data.linear_acceleration.z = imu->acc_z;
+  const double acceleration_scale = imu_si_ ? 9.80665 : 1.0;
+  imu_data.linear_acceleration.x = imu->acc_x * acceleration_scale;
+  imu_data.linear_acceleration.y = imu->acc_y * acceleration_scale;
+  imu_data.linear_acceleration.z = imu->acc_z * acceleration_scale;
+  if (imu_si_) imu_data.orientation_covariance[0] = -1.0;
+  imu_calibration_.Apply(imu_data);
 
   QueuePopUpdate(queue);
   ++published_packet;
@@ -503,7 +655,16 @@ uint32_t Lddc::PublishImuData(LidarDataQueue *queue, uint32_t packet_num,
       std::dynamic_pointer_cast<rclcpp::Publisher
       <sensor_msgs::msg::Imu>>(GetCurrentImuPublisher(handle));
   if (kOutputToRos == output_type_) {
-    publisher->publish(imu_data);
+    std::lock_guard<std::mutex> lock(clock_mutex_);
+    if (imu_si_ && !(std::isfinite(imu_data.angular_velocity.x) &&
+        std::isfinite(imu_data.angular_velocity.y) && std::isfinite(imu_data.angular_velocity.z) &&
+        std::isfinite(imu_data.linear_acceleration.x) && std::isfinite(imu_data.linear_acceleration.y) &&
+        std::isfinite(imu_data.linear_acceleration.z))) {
+      ++dropped_[SensorClock::Imu];
+      if (sensor_clock_.fault.empty()) sensor_clock_.reason = "nonfinite_imu";
+    } else if (MapStamp(SensorClock::Imu, handle, imu_data.header.stamp)) {
+      publisher->publish(imu_data);
+    }
   } else {
 #if 0    
     if (bag_) {
@@ -518,6 +679,13 @@ uint32_t Lddc::PublishImuData(LidarDataQueue *queue, uint32_t packet_num,
 int Lddc::RegisterLds(Lds *lds) {
   if (lds_ == nullptr) {
     lds_ = lds;
+    lds_->SetImuEnabled(enable_imu_);
+    if (host_offset_ && !enable_imu_) {
+      auto clock = cur_node_->get_clock();
+      lds_->SetHostClock([clock]() { return clock->now().nanoseconds(); });
+    } else {
+      lds_->SetHostClock({});
+    }
     return 0;
   } else {
     return -1;
@@ -548,6 +716,7 @@ void Lddc::PollingLidarPointCloudData(uint8_t handle, LidarDevice *lidar) {
 }
 
 void Lddc::PollingLidarImuData(uint8_t handle, LidarDevice *lidar) {
+  if (!enable_imu_) return;
   LidarDataQueue *p_queue = &lidar->imu_data;
   if (p_queue->storage_packet == nullptr) {
     return;

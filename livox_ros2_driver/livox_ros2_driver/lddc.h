@@ -26,6 +26,10 @@
 
 #include <string>
 #include <memory>
+#include <mutex>
+#include "sensor_clock.h"
+#include "imu_calibration.h"
+#include <std_msgs/msg/string.hpp>
 #include "lds.h"
 #include "livox_sdk.h"
 
@@ -67,12 +71,27 @@ class Lddc {
 
   uint8_t GetTransferFormat(void) { return transfer_format_; }
   uint8_t IsMultiTopic(void) { return use_multi_topic_; }
-  void SetRosNode(rclcpp::Node * node) { cur_node_ = node; }
+  void SetRosNode(rclcpp::Node *node);
   void SetPublishFrq(uint32_t frq) { publish_frq_ = frq; }
 
   Lds *lds_;
 
  private:
+  friend struct LddcTestAccess;
+  bool MapStamp(SensorClock::Stream stream, uint8_t handle,
+                builtin_interfaces::msg::Time &stamp, const StoragePacket *observation = nullptr);
+  void ReportTimeStatus();
+  bool host_offset_ = false;
+  bool imu_si_ = false;
+  bool enable_imu_ = false;
+  ImuCalibration imu_calibration_;
+  int clock_handle_ = -1;
+  SensorClock sensor_clock_;
+  std::mutex clock_mutex_;
+  std::array<uint64_t, 2> published_{{0, 0}}, dropped_{{0, 0}};
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr time_status_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
+  std::string last_state_;
   int32_t GetPublishStartTime(LidarDevice *lidar, LidarDataQueue *queue,
                               uint64_t *start_time,
                               StoragePacket *storage_packet);

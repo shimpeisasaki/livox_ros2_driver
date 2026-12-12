@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string>
 #include <vector>
+#include <functional>
 #include <mutex>
 #include <condition_variable>
 
@@ -424,6 +425,10 @@ class Lds {
   virtual ~Lds();
 
   void StorageRawPacket(uint8_t handle, LivoxEthPacket* eth_packet);
+  // Configure once before SDK start; read-only during callback/thread lifetime.
+  void SetImuEnabled(bool enabled) { imu_enabled_ = enabled; }
+  bool ImuEnabled() const { return imu_enabled_; }
+  void SetHostClock(std::function<int64_t()> clock) { host_clock_ = clock; }
   uint8_t GetDeviceType(uint8_t handle);
   static void ResetLidar(LidarDevice *lidar, uint8_t data_src);
   static void SetLidarDataSrc(LidarDevice *lidar, uint8_t data_src);
@@ -445,6 +450,8 @@ class Lds {
   uint8_t data_src_;
 
  private:
+  bool imu_enabled_ = false;
+  std::function<int64_t()> host_clock_;
   volatile bool request_exit_;
 };
 
